@@ -1,136 +1,239 @@
 # Module State Recovery Script (Educational Use Only)
 
-⚠️ **Disclaimer**: This script exists for **educational purposes only**.  
-It must **not** be used in production environments. Not because we hate to share, but because of the dangers.
-ICT.technology KLG expressly rejects any liability for damages, data loss, or outages resulting from the use or misuse of this script.  
+⚠️ Disclaimer: This script exists for educational purposes only. It must not be used in production environments. *ICT.technology KLG* expressly rejects any liability for damages, data loss, or outages resulting from the use or misuse of this script.
 
-The script demonstrates techniques for handling Terraform state inconsistencies, including backup, module detection, optional "mv-first" state migration via a mapping file, and safe preview mode. It is intended to help engineers understand advanced state surgery scenarios, but it is not hardened for enterprise-grade use.  
-
-Commercial usage is prohibited under the license (see below).
+The script demonstrates techniques for handling Terraform state inconsistencies with a safety-first workflow: state backup, plan analysis, module scope detection, optional “mv-first” state migration via a mapping file, negative filtering via a keep list, and a strict dry-run and review gate. It is intended to help engineers understand advanced state surgery scenarios. Commercial usage is prohibited under the license.
 
 ---
 
-## How It Works
+## What’s New
 
-- **State Backup**  
-  Before any operation, the script creates a JSON backup of your current Terraform state.  
-
-- **Plan & JSON Export**  
-  A Terraform plan is executed and exported to JSON, which is then parsed to detect modules that show changes.  
-
-- **Candidate Modules & Resources**  
-  Based on the plan, affected modules and their state addresses are identified.  
-
-- **mv-first Strategy with `moves.txt`**  
-  Before removing resources from the state, the script allows you to define a `moves.txt` file to rename or move resources safely with `terraform state mv`.  
-  - Each line has the format:  
-    ```
-    SRC DEST
-    ```
-    Example:  
-    ```
-    module.network.oci_core_subnet.this["subnet-app"] module.vpc.oci_core_subnet.this["subnet-app"]
-    ```
-  - This ensures that existing cloud resources are kept and simply mapped to a new address, instead of being destroyed and recreated.  
-
-- **Preview & Dry-Run**  
-  By default, the script runs in **Dry-Run mode**. It previews which addresses would be moved or removed, but does not change anything.  
-
-- **Confirmation**  
-  To apply changes, you must run the script with `CONFIRM=1`.  
-  Example:  
-  ```bash
-  CONFIRM=1 ./module-state-recovery.sh
-````
-
-* **Safe Cleanup**
-  Resources not covered by `moves.txt` are removed from the state only if necessary, and a post-operation backup is created.
+* Strict delete filter with `STRICT_DELETES=1` to scope work to destructive changes only.
+* Double “dead-man’s switch”: require both `CONFIRM=1` and `I_UNDERSTAND=YES`, or use `CONFIRM=review` for interactive, address-by-address prompts.
+* Signal traps for `INT` and `TERM` with best-effort cleanup and clear guidance on partial operations.
+* `moves.txt` is now **TAB-separated** for robust parsing, even if addresses contain spaces.
+* `keep.txt` negative list to exclude specific addresses from `mv` or `rm`.
+* Remote backend safety note to avoid concurrent operations.
+* Post-change re-plan and short report listing potential re-imports.
+* Optional provider lock via `terraform providers lock` to reduce provider drift.
+* Configurable binaries and platforms: `TF_BIN`, `JQ_BIN`, `LOCK_PLATFORMS`.
 
 ---
 
-## Worked Example: Using `moves.txt`
+## Requirements
 
-Imagine you renamed a module in your Terraform code from `module.network` to `module.vpc`.
-Terraform will see these as completely new resources, but they already exist in the cloud.
-To avoid deletion and recreation, you can use `moves.txt`.
+* Terraform CLI available as `terraform` or set `TF_BIN=/path/to/terraform`
+* `jq` 1.6+ available as `jq` or set `JQ_BIN=/path/to/jq`
+* A working Terraform configuration and initialized backend
 
-### Step 1: Identify Old and New Addresses
+---
 
-Run:
+## Quick Start
 
-```bash
-terraform state list
-```
-
-Suppose you see:
-
-```
-module.network.oci_core_subnet.this["subnet-app"]
-```
-
-After renaming in your code, Terraform expects:
-
-```
-module.vpc.oci_core_subnet.this["subnet-app"]
-```
-
-### Step 2: Create `moves.txt`
-
-Add a line to `moves.txt`:
-
-```
-module.network.oci_core_subnet.this["subnet-app"] module.vpc.oci_core_subnet.this["subnet-app"]
-```
-
-You can add multiple lines if multiple resources moved.
-
-### Step 3: Dry-Run
-
-Run the script without confirmation:
+Dry-run preview (no changes):
 
 ```bash
 ./module-state-recovery.sh
 ```
 
-It will preview:
+Enforce “mv-first” with a TAB-separated `moves.txt` and run interactively (prompt per operation):
+
+```bash
+CONFIRM=review ./module-state-recovery.sh
+```
+
+Apply changes non-interactively with the double guard:
+
+```bash
+CONFIRM=1 I_UNDERSTAND=YES ./module-state-recovery.sh
+```
+
+Restrict to destructive module scopes only:
+
+```bash
+STRICT_DELETES=1 CONFIRM=review ./module-state-recovery.sh
+```
+
+Lock providers for reproducibility after operations:
+
+```bash
+LOCK_PLATFORMS="linux_amd64,linux_arm64" CONFIRM=1 I_UNDERSTAND=YES ./module-state-recovery.sh
+```
+
+---
+
+## How It Works
+
+* State backup
+  A JSON snapshot of your current Terraform state is saved before any operation.
+
+* Plan and JSON export
+  The script runs `terraform plan` and exports it to JSON for analysis.
+
+* Candidate module scopes
+  From the plan’s `resource_changes`, module scopes with changes are detected. With `STRICT_DELETES=1`, only scopes containing delete actions are considered.
+
+* Target addresses
+  All state addresses under the changing module scopes are enumerated and de-duplicated. An optional `keep.txt` excludes addresses you do not want touched.
+
+* mv-first with `moves.txt`
+  If present, `moves.txt` defines safe renames using `terraform state mv` before any removals.
+
+* Preview and gating
+  By default, the script only previews what would happen. To execute, either enable interactive review with `CONFIRM=review` or use the double guard `CONFIRM=1 I_UNDERSTAND=YES`.
+
+* Cleanup of residuals
+  After `mv` operations, remaining addresses in scope can be removed from state. A post-operation snapshot is saved.
+
+* Post-plan report
+  The script re-plans and prints a short list of potential imports (addresses with create/replace) to guide follow-up `terraform import` steps.
+
+* Provider locking (optional)
+  If `LOCK_PLATFORMS` is set, the script runs `terraform providers lock -platform=...` to minimize provider drift.
+
+---
+
+## Input Files
+
+### `moves.txt` (TAB-separated)
+
+Each non-comment line defines a move operation:
+
+```
+SRC<TAB>DEST
+```
+
+Example:
+
+```
+module.network.oci_core_subnet.this["subnet-app"]	module.vpc.oci_core_subnet.this["subnet-app"]
+```
+
+This keeps existing cloud resources by remapping their state address instead of re-creating them.
+
+### `keep.txt`
+
+One address per line to exclude from any change. Lines starting with `#` are ignored.
+
+Example:
+
+```
+# never touch these
+module.vpc.oci_core_network_security_group.this["core"]
+module.vpc.oci_core_vcn.this
+```
+
+---
+
+## Execution Modes
+
+* Default (preview only)
+  Prints candidate module scopes, affected state addresses, and planned moves. No changes applied.
+
+* `CONFIRM=review`
+  Interactive, prompts `mv?` and `rm?` per address. Ignores `CONFIRM=1`.
+
+* `CONFIRM=1 I_UNDERSTAND=YES`
+  Non-interactive execution. Applies moves first, then removes residual addresses.
+
+* `STRICT_DELETES=1`
+  Narrows scope to module paths where the plan contains delete actions.
+
+---
+
+## Worked Example: Using `moves.txt`
+
+You renamed a module from `module.network` to `module.vpc`. Terraform now perceives resources as new, although they already exist.
+
+1. Identify addresses
+
+```bash
+terraform state list
+```
+
+You see:
+
+```
+module.network.oci_core_subnet.this["subnet-app"]
+```
+
+In code, you now expect:
+
+```
+module.vpc.oci_core_subnet.this["subnet-app"]
+```
+
+2. Create `moves.txt` (TAB-separated)
+
+```
+module.network.oci_core_subnet.this["subnet-app"]	module.vpc.oci_core_subnet.this["subnet-app"]
+```
+
+3. Dry-run
+
+```bash
+./module-state-recovery.sh
+```
+
+Preview example:
 
 ```
 [preview] Planned moves:
   terraform state mv module.network.oci_core_subnet.this["subnet-app"] module.vpc.oci_core_subnet.this["subnet-app"]
 ```
 
-### Step 4: Apply with Confirmation
+4. Apply
 
-If the preview looks correct, run:
+Interactive:
 
 ```bash
-CONFIRM=1 ./module-state-recovery.sh
+CONFIRM=review ./module-state-recovery.sh
 ```
 
-This executes the safe `terraform state mv` for you.
-No resources are destroyed, no downtime is introduced.
+Non-interactive with double guard:
+
+```bash
+CONFIRM=1 I_UNDERSTAND=YES ./module-state-recovery.sh
+```
+
+No resources in the cloud are destroyed, downtime is avoided.
 
 ---
 
-## Script Disclaimer Header
+## Operational Safety Notes
 
-Add this at the very top of the script file:
+* Remote backends and concurrency
+  Ensure there are no concurrent Terraform runs. Rely on backend locking and avoid parallel plans/applies.
 
-```bash
-# =============================================================================
-# ICT.technology KLG - Module State Recovery Script (Educational Only)
-#
-# DISCLAIMER:
-# This script is provided strictly for educational purposes.
-# Do NOT use this script in production environments.
-# ICT.technology KLG disclaims all warranties and liability for
-# any damage, outage, or data loss caused by the use of this script.
-#
-# License: Business Source License (BSL) - Non-Commercial Use Only
-# For commercial use, a separate license agreement is required.
-# Contact: ralf.ramge@ict.technology
-# =============================================================================
-```
+* Signals and partial operations
+  Interruptions trigger cleanup and a warning. Review the pre/post state snapshots and the terminal log before proceeding.
+
+* Aftercare
+  Update module source and version pins as needed, then:
+
+  ```bash
+  terraform init -upgrade && terraform plan
+  # import where required:
+  terraform import <addr> <id>
+  ```
+
+* Provider drift
+  Consider locking providers for your target platforms:
+
+  ```bash
+  terraform providers lock -platform=linux_amd64 -platform=linux_arm64
+  ```
+
+---
+
+## Configuration via Environment Variables
+
+* `STRICT_DELETES=1` - consider only delete actions when selecting module scopes
+* `CONFIRM=review` - interactive mode with per-operation prompts
+* `CONFIRM=1` and `I_UNDERSTAND=YES` - non-interactive execution gate
+* `LOCK_PLATFORMS="linux_amd64,linux_arm64"` - lock providers for these platforms
+* `TF_BIN=/path/to/terraform` - override Terraform binary
+* `JQ_BIN=/path/to/jq` - override jq binary
 
 ---
 
@@ -147,7 +250,7 @@ Company: *ICT.technology KLG* ([https://ict.technology](https://ict.technology))
 
 **Business Source License (BSL) - Non-Commercial Use Only**
 
-This software is licensed under the Business Source License. You may use this software for non-commercial purposes only. Commercial use requires a separate license agreement.
+This software is licensed under the Business Source License 1.1. You may use this software for non-commercial purposes only. Commercial use requires a separate license agreement.
 
 For commercial licensing inquiries, please contact: [ralf.ramge@ict.technology](mailto:ralf.ramge@ict.technology)
 
@@ -155,12 +258,10 @@ Business Source License 1.1
 
 Copyright (c) 2025 *ICT.technology KLG*
 
-Licensed under the Business Source License 1.1 (the "License");
-you may not use this file except in compliance with the License.
+Licensed under the Business Source License 1.1 (the "License"); you may not use this file except in compliance with the License.
 
 Non-commercial use of this software is permitted.
 
 For commercial use, please contact [ralf.ramge@ict.technology](mailto:ralf.ramge@ict.technology)
 The full license text is available at: [https://mariadb.com/bsl11/](https://mariadb.com/bsl11/)
 
-```
