@@ -20,13 +20,13 @@ set -euo pipefail
 # -----------------------------------------------------------------------------
 # Configuration via environment variables
 # -----------------------------------------------------------------------------
-# STRICT_DELETES=1     -> nur Module berücksichtigen, die Delete-Aktionen enthalten
-# CONFIRM=1            -> scharf schalten
-# I_UNDERSTAND=YES     -> zweite Schranke
-# CONFIRM=review       -> interaktive Bestätigung pro Operation (mv/rm), ignoriert CONFIRM=1
-# LOCK_PLATFORMS=...   -> Kommagetrennte Liste für 'terraform providers lock -platform'
-# JQ_BIN=jq            -> alternativ Pfad zu jq
-# TF_BIN=terraform     -> alternativ Pfad zu terraform
+# STRICT_DELETES=1     -> consider only modules that contain delete actions
+# CONFIRM=1            -> arm the script for actual changes
+# I_UNDERSTAND=YES     -> second safety gate
+# CONFIRM=review       -> interactive confirmation per operation (mv/rm), ignores CONFIRM=1
+# LOCK_PLATFORMS=...   -> comma separated list for 'terraform providers lock -platform'
+# JQ_BIN=jq            -> alternative path to jq
+# TF_BIN=terraform     -> alternative path to terraform
 
 JQ_BIN="${JQ_BIN:-jq}"
 TF_BIN="${TF_BIN:-terraform}"
@@ -46,7 +46,7 @@ planjson="tfplan.json"
 
 partial_note_shown=0
 cleanup() {
-  # Best-effort Aufräumen temporärer Dateien
+  # Best-effort cleanup of temporary files
   rm -f "$planfile" "$planjson" 2>/dev/null || true
 }
 trap 'echo; echo "[trap] Interrupted. Check backups and partial operations."; partial_note_shown=1; cleanup; exit 130' INT
@@ -54,18 +54,18 @@ trap 'cleanup' EXIT TERM
 
 echo "[info] Starting module state recovery process..."
 
-# 0) Kontext anzeigen
+# 0) Show context
 ws="$("$TF_BIN" workspace show 2>/dev/null || true)"
 [[ -n "${ws}" ]] && echo "[info] Workspace: ${ws}"
 
-# Warnhinweis zu Remote-Backends und parallelem Zugriff
+# Warning for remote backends and concurrent access
 echo "[warn] Ensure no concurrent runs. For remote backends, rely on state locking and avoid parallel plans/applies."
 
-# 1) State-Backup
+# 1) State backup
 echo "[info] Backing up state to ${backup}"
 $TF_BIN state pull > "${backup}"
 
-# 2) Plan erstellen (detailed-exitcode: 0=no changes, 2=changes)
+# 2) Create plan (detailed-exitcode: 0=no changes, 2=changes)
 echo "[info] Creating plan..."
 set +e
 $TF_BIN plan -out="$planfile" -no-color -detailed-exitcode
@@ -76,13 +76,13 @@ if [[ $ec -ne 0 && $ec -ne 2 ]]; then
   exit $ec
 fi
 
-# 3) Plan nach JSON exportieren
+# 3) Export plan to JSON
 echo "[info] Exporting plan to JSON..."
 $TF_BIN show -no-color -json "$planfile" > "$planjson"
 
-# 4) Modulpfade extrahieren, die Änderungen enthalten
-#    - STRICT_DELETES=1 berücksichtigt nur echte Delete-Aktionen
-#    - robust für jq 1.6: try/catch und match()? .string
+# 4) Extract module paths that contain changes
+#    - STRICT_DELETES=1 considers only actual delete actions
+#    - robust for jq 1.6: try/catch and match()? .string
 if [[ "${STRICT_DELETES:-0}" == "1" ]]; then
   jq_filter='
     [
@@ -119,7 +119,7 @@ fi
 echo "[info] Candidate modules with changes:"
 printf '  - %s\n' "${modules[@]}"
 
-# 5) Betroffene State-Adressen je Modul ermitteln
+# 5) Determine affected state addresses per module
 echo "[info] Enumerating state addresses per module (preview):"
 mapfile -t all_state < <($TF_BIN state list || true)
 
@@ -139,7 +139,7 @@ if ((${#victims[@]})); then
   readarray -t victims < <(printf '%s\n' "${victims[@]}" | sort -u)
 fi
 
-# 5a) Negativliste keep.txt anwenden
+# 5a) Apply negative list keep.txt
 declare -A keep
 if [[ -f keep.txt ]]; then
   echo "[info] Found keep.txt, applying negative filter..."
@@ -169,13 +169,13 @@ fi
 printf '[preview] %d state addresses would be touched:\n' "${#victims[@]}"
 printf '  %s\n' "${victims[@]}"
 
-# 6) Optional: mv-first über Mapping-Datei moves.txt (TAB-getrennt: SRC<TAB>DEST)
+# 6) Optional: mv-first via mapping file moves.txt (TAB-separated: SRC<TAB>DEST)
 declare -a mv_src mv_dst
 if [[ -f moves.txt ]]; then
   echo "[info] Found moves.txt, preparing mv operations (TAB-separated)..."
   while IFS= read -r raw; do
     [[ -z "$raw" || "${raw:0:1}" == "#" ]] && continue
-    # Warnen, wenn keine Tabs enthalten sind
+    # Warn if no TAB is present
     if [[ "$raw" != *$'\t'* ]]; then
       echo "[warn] moves.txt line without TAB separator, skipping: $raw" >&2
       continue
@@ -197,7 +197,7 @@ if [[ -f moves.txt ]]; then
   fi
 fi
 
-# 7) Review-/Dry-Run-Schranke
+# 7) Review/Dry-run gate
 if [[ "${CONFIRM:-0}" != "1" && "${CONFIRM:-}" != "review" ]]; then
   echo "[safe] Dry-run only. Set CONFIRM=1 and I_UNDERSTAND=YES to enact moves/removals."
   echo "       Example: CONFIRM=1 I_UNDERSTAND=YES ./module-state-recovery.sh"
@@ -227,8 +227,8 @@ confirm_op() {
   fi
 }
 
-# 8) Änderungen durchführen
-# 8a) Erst mv-Operationen, falls vorhanden
+# 8) Apply changes
+# 8a) First run mv operations, if any
 if ((${#mv_src[@]})); then
   for ((i=0;i<${#mv_src[@]};i++)); do
     if confirm_op "[mv?] ${mv_src[$i]} -> ${mv_dst[$i]}"; then
@@ -240,7 +240,7 @@ if ((${#mv_src[@]})); then
   done
 fi
 
-# 8b) Übrig gebliebene Opfer entfernen, nicht bereits via mv umgezogen
+# 8b) Remove remaining targets that were not moved via mv
 declare -A moved
 for src in "${mv_src[@]:-}"; do moved["$src"]=1; done
 
@@ -256,7 +256,7 @@ for addr in "${victims[@]}"; do
   fi
 done
 
-# 9) Post-Plan und Kurzreport
+# 9) Post-plan and short report
 echo "[info] Re-planning after state changes..."
 set +e
 $TF_BIN plan -no-color -out="$planfile"
@@ -266,7 +266,7 @@ if [[ $plan_ec -ne 0 && $plan_ec -ne 2 ]]; then
   echo "[warn] Post-change plan encountered issues (exit $plan_ec). Review manually."
 else
   $TF_BIN show -no-color -json "$planfile" > "$planjson" || true
-  # Heuristischer Kurzreport: Ressourcen mit create/replace als mögliche Re-Import-Kandidaten
+  # Heuristic short report: resources with create/replace as potential re-import candidates
   if [[ -s "$planjson" ]]; then
     echo "[report] Potential imports still required (create/replace actions):"
     $JQ_BIN -r '
@@ -279,13 +279,13 @@ else
   fi
 fi
 
-# 10) Hinweis zu weiterem Vorgehen
+# 10) Next steps
 echo "[next] Re-import with corrected module versions:"
 echo "       - Update module sources/versions"
 echo "       - Run: terraform init -upgrade && terraform plan"
 echo "       - Use: terraform import <addr> <id> where needed"
 
-# 11) Optional Provider-Locking zur Drift-Minimierung
+# 11) Optional provider locking to minimize drift
 if [[ -n "${LOCK_PLATFORMS:-}" ]]; then
   IFS=',' read -r -a plats <<< "$LOCK_PLATFORMS"
   args=()
@@ -296,10 +296,9 @@ else
   echo "[hint] Consider: terraform providers lock -platform=<os_arch>[, ...] to minimize provider drift."
 fi
 
-# 12) Abschluss-Snapshot
+# 12) Final snapshot
 echo "[info] Saving post-operation state to ${post_backup}"
 $TF_BIN state pull > "${post_backup}"
 
 cleanup
 echo "[done] Module state recovery completed."
-
